@@ -7083,6 +7083,7 @@ public:
     PhaseStatus fgWasmVirtualIP();
     PhaseStatus fgWasmForwardLocalCopies();
     bool        fgWasmRematerializeInvariantLocals();
+    bool        fgWasmSinkSingleUseValues();
     static bool fgWasmIsRematerializableValue(GenTree* node);
     bool        fgWasmMayEmitCall();
     PhaseStatus fgWasmFindGCRefCandidates();

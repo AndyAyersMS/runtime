@@ -3773,6 +3773,7 @@ PhaseStatus Compiler::fgWasmForwardLocalCopies()
 
     if (m_wasmLocalCopyBlocks == nullptr)
     {
+        modified |= fgWasmSinkSingleUseValues();
         return modified ? PhaseStatus::MODIFIED_EVERYTHING : PhaseStatus::MODIFIED_NOTHING;
     }
 
@@ -3937,6 +3938,7 @@ PhaseStatus Compiler::fgWasmForwardLocalCopies()
         }
     }
 
+    modified |= fgWasmSinkSingleUseValues();
     return modified ? PhaseStatus::MODIFIED_EVERYTHING : PhaseStatus::MODIFIED_NOTHING;
 }
 
@@ -4115,6 +4117,211 @@ bool Compiler::fgWasmRematerializeInvariantLocals()
         {
             VarSetOps::DiffD(this, block->bbLiveIn, removed);
             VarSetOps::DiffD(this, block->bbLiveOut, removed);
+        }
+    }
+
+    return modified;
+}
+
+//-----------------------------------------------------------------------------
+// fgWasmSinkSingleUseValues: evaluate single-use values directly at their use.
+//
+// Returns:
+//   true if the IR was modified
+//
+// Notes:
+//   Looks for "V; STORE_LCL_VAR<tmp>(V); L1 ... Ln; LCL_VAR<tmp>" within a block,
+//   where "tmp" has no other references and L1 ... Ln are local reads or constants
+//   (typically the preceding operands of the user of "tmp"). Moving L1 ... Ln ahead
+//   of V and letting the user consume V directly preserves Wasm operand stack order
+//   and saves a local.set/local.get pair and a Wasm local.
+//
+//   The moved reads must not be affected by V: their locals must not be address
+//   exposed or read by V, and the shadow stack pointer cannot move past a LCLHEAP.
+//   GC refs must not be left on the Wasm operand stack across a call in V, since
+//   the GC can only see refs held on the shadow stack.
+//
+//   If V is a local read, it now reaches the user directly, so the local must not be
+//   redefined before the user.
+//
+//   Runs after late liveness, so ref counts are exact.
+//
+bool Compiler::fgWasmSinkSingleUseValues()
+{
+    auto isMovableRead = [this](GenTree* node) {
+        if (node->OperIsConst())
+        {
+            return true;
+        }
+
+        if (!node->OperIs(GT_LCL_VAR) || node->isContained())
+        {
+            return false;
+        }
+
+        LclVarDsc* const dsc = lvaGetDesc(node->AsLclVar());
+        if (dsc->IsAddressExposed() || dsc->lvPromoted)
+        {
+            return false;
+        }
+
+        return !dsc->lvIsStructField || !lvaGetDesc(dsc->lvParentLcl)->IsAddressExposed();
+    };
+
+    auto isEligibleTemp = [this, &isMovableRead](GenTreeLclVar* store) {
+        LclVarDsc* const dsc  = lvaGetDesc(store);
+        var_types const  type = dsc->TypeGet();
+        GenTree* const   data = store->Data();
+
+        return (dsc->lvRefCnt() == 2) && !dsc->lvIsParam && !dsc->lvIsStructField && !dsc->lvIsOSRLocal &&
+               !dsc->lvPromoted && !dsc->IsAddressExposed() && !dsc->lvImplicitlyReferenced &&
+               varTypeIsEnregisterable(type) && !varTypeIsStruct(type) && !varTypeIsSmall(type) &&
+               (store->TypeGet() == type) && (genActualType(data) == type) && !data->isContained() &&
+               (!data->OperIsLocalRead() || isMovableRead(data)) &&
+               ((data->gtLIRFlags & LIR::Flags::MultiplyUsed) == 0) && (data->gtNext == store);
+    };
+
+    // A local read V now feeds the user directly, so its local must not be redefined before the user.
+    // Other reads are rejected as well, so V stays the last read of the local. Contained users are
+    // followed to the node that actually consumes their operands.
+    auto isReferencedBefore = [this](LIR::Range& range, unsigned lclNum, GenTree* from, GenTree* user) {
+        while (user->isContained())
+        {
+            LIR::Use userUse;
+            if (!range.TryGetUse(user, &userUse))
+            {
+                return true;
+            }
+
+            user = userUse.User();
+        }
+
+        for (GenTree* node = from; node != user; node = node->gtNext)
+        {
+            bool referenced = node->OperIsAnyLocal() && (node->AsLclVarCommon()->GetLclNum() == lclNum);
+            node->VisitLogicalLocalDefs(this, [&](const auto& def) {
+                referenced |= (def.GetLclNum() == lclNum);
+                return GenTree::VisitResult::Continue;
+            });
+
+            if (referenced)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    };
+
+    bool modified = false;
+
+    for (BasicBlock* const block : Blocks())
+    {
+        LIR::Range&    range     = LIR::AsRange(block);
+        GenTreeLclVar* candidate = nullptr;
+
+        for (GenTree* node = range.FirstNode(); node != nullptr;)
+        {
+            GenTree* const next = node->gtNext;
+
+            if (candidate != nullptr)
+            {
+                if (node->OperIs(GT_LCL_VAR) && (node->AsLclVar()->GetLclNum() == candidate->GetLclNum()))
+                {
+                    GenTreeLclVar* const store = candidate;
+                    candidate                  = nullptr;
+
+                    GenTree* const     value    = store->Data();
+                    bool               isClosed = false;
+                    LIR::ReadOnlyRange valueRange = range.GetTreeRange(value, &isClosed);
+                    LIR::Use           use;
+
+                    if (!isClosed || node->isContained() || (node->TypeGet() != store->TypeGet()) ||
+                        !range.TryGetUse(node, &use) ||
+                        (value->OperIs(GT_LCL_VAR) &&
+                         isReferencedBefore(range, value->AsLclVar()->GetLclNum(), node->gtNext, use.User())))
+                    {
+                        node = next;
+                        continue;
+                    }
+
+                    // Check the reads being moved against the value's computation.
+                    bool valueHasCall    = false;
+                    bool valueHasLclHeap = false;
+                    for (GenTree* const valueNode : valueRange)
+                    {
+                        valueHasCall |= valueNode->IsCall();
+                        valueHasLclHeap |= valueNode->OperIs(GT_LCLHEAP);
+                    }
+
+                    bool canMove = true;
+                    for (GenTree* read = store->gtNext; canMove && (read != node); read = read->gtNext)
+                    {
+                        if (!read->OperIs(GT_LCL_VAR))
+                        {
+                            continue;
+                        }
+
+                        LclVarDsc* const dsc = lvaGetDesc(read->AsLclVar());
+                        if ((valueHasCall && varTypeIsGC(read)) || (valueHasLclHeap && dsc->lvImplicitlyReferenced))
+                        {
+                            canMove = false;
+                            break;
+                        }
+
+                        for (GenTree* const valueNode : valueRange)
+                        {
+                            if (valueNode->OperIsLocal() &&
+                                (valueNode->AsLclVarCommon()->GetLclNum() == read->AsLclVar()->GetLclNum()))
+                            {
+                                canMove = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!canMove)
+                    {
+                        node = next;
+                        continue;
+                    }
+
+                    unsigned const lclNum = store->GetLclNum();
+                    JITDUMP("Sinking [%06u] into [%06u] in place of single-use V%02u\n", dspTreeID(value),
+                            dspTreeID(use.User()), lclNum);
+
+                    if (store->gtNext != node)
+                    {
+                        LIR::Range moved = range.Remove(store->gtNext, node->gtPrev);
+                        range.InsertBefore(valueRange.FirstNode(), std::move(moved));
+                    }
+
+                    range.Remove(store);
+                    value->gtLIRFlags |= (node->gtLIRFlags & LIR::Flags::MultiplyUsed);
+                    use.ReplaceWith(value);
+                    range.Remove(node);
+
+                    LclVarDsc* const dsc = lvaGetDesc(lclNum);
+                    dsc->setLvRefCnt(0);
+                    dsc->setLvRefCntWtd(0);
+                    modified = true;
+
+                    node = next;
+                    continue;
+                }
+
+                if (!isMovableRead(node))
+                {
+                    candidate = nullptr;
+                }
+            }
+
+            if (node->OperIs(GT_STORE_LCL_VAR) && isEligibleTemp(node->AsLclVar()))
+            {
+                candidate = node->AsLclVar();
+            }
+
+            node = next;
         }
     }
 
