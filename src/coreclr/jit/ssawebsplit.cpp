@@ -450,7 +450,7 @@ PhaseStatus Compiler::fgSsaWebSplit()
 
             // Copy flags that downstream phases rely on for correctness.
             newVarDsc->lvHasLdAddrOp      = varDsc->lvHasLdAddrOp;
-            newVarDsc->lvLiveInOutOfHndlr = varDsc->lvLiveInOutOfHndlr;
+            newVarDsc->CopyLiveInOutOfHandler(varDsc);
             newVarDsc->lvIsMultiRegRet    = varDsc->lvIsMultiRegRet;
             newVarDsc->lvIsMultiRegDest   = varDsc->lvIsMultiRegDest;
 

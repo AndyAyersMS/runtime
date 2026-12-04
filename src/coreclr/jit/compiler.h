@@ -1245,6 +1245,11 @@ public:
         return lvLiveInOutOfHandler != 0;
     }
 
+    void CopyLiveInOutOfHandler(const LclVarDsc* other)
+    {
+        lvLiveInOutOfHandler = other->lvLiveInOutOfHandler;
+    }
+
     //-----------------------------------------------------------------------------
     //  IsAlwaysAliveInMemory: Determines if this variable's value is always
     //     up-to-date on stack. This is possible if this is an EH-var or
