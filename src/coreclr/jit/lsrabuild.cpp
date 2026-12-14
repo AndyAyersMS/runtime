@@ -1587,6 +1587,17 @@ void LinearScan::buildUpperVectorRestoreRefPosition(
             restorePos->liveVarUpperSave = savePos->liveVarUpperSave;
         }
 
+        // Record the cost of this save/restore pair, for use by heuristics after all intervals are built.
+        //
+        if (!savePos->skipSaveRestore)
+        {
+            assert(upperVectorSaveInfo != nullptr);
+            UpperVectorSaveInfo& info = upperVectorSaveInfo[varIndex];
+            info.saveCount++;
+            info.saveWeight += blockInfo[savePos->bbNum].weight;
+            info.restoreWeight += blockInfo[restorePos->bbNum].weight;
+        }
+
 #ifdef TARGET_XARCH
         restorePos->regOptional = true;
 #endif
@@ -2687,6 +2698,75 @@ void LinearScan::buildIntervals()
                 }
             }
         }
+
+#if FEATURE_PARTIAL_SIMD_CALLEE_SAVE
+        // Adjust heuristics for large vector vars that are only partially preserved by callee-save registers.
+        //
+        // If such a var lives in a callee-save register, its upper half must be saved and restored around
+        // every call it is live across. If instead it lives in a callee-trash register, it is spilled (once
+        // per def) and reloaded after calls. So if a var crosses more calls than it has defs, and most of
+        // its uses follow a call anyway, prefer the latter.
+        //
+        VarSetOps::Iter largeVectorIter(m_compiler, largeVectorVars);
+        unsigned        largeVectorIndex = 0;
+        while (largeVectorIter.NextElem(&largeVectorIndex))
+        {
+            // Restores mark uses that follow a call (or, for restores at the end of a block, that the var
+            // is live out after a call); those need a restore (or a reload) either way.
+            //
+            const UpperVectorSaveInfo& info          = upperVectorSaveInfo[largeVectorIndex];
+            const unsigned             saveCount     = info.saveCount;
+            const weight_t             saveWeight    = info.saveWeight;
+            const weight_t             restoreWeight = info.restoreWeight;
+
+            if (saveCount < 2)
+            {
+                continue;
+            }
+
+            Interval* const lclVarInterval = getIntervalForLocalVar(largeVectorIndex);
+            weight_t        defWeight      = 0;
+            weight_t        useWeight      = 0;
+
+            for (RefPosition* ref = lclVarInterval->firstRefPosition; ref != nullptr; ref = ref->nextRefPosition)
+            {
+                if (RefTypeIsDef(ref->refType))
+                {
+                    defWeight += (ref->refType == RefTypeParamDef) ? BB_UNITY_WEIGHT : blockInfo[ref->bbNum].weight;
+                }
+                else if (ref->refType == RefTypeUse)
+                {
+                    useWeight += blockInfo[ref->bbNum].weight;
+                }
+            }
+
+            // Only switch if the var crosses more calls than it has defs, and most of its uses
+            // follow a call. Otherwise, the var is used heavily in call-free code where keeping
+            // it in a register matters more.
+            //
+            if ((saveWeight <= defWeight) || ((2 * restoreWeight) < useWeight))
+            {
+                continue;
+            }
+
+            JITDUMP("V%02u crosses %u calls (weight " FMT_WT ") with def weight " FMT_WT ", use weight " FMT_WT
+                    ", restore weight " FMT_WT "; avoiding partially callee-saved registers\n",
+                    lclVarInterval->varNum, saveCount, saveWeight, defWeight, useWeight, restoreWeight);
+
+            const SingleTypeRegSet calleeSaveMask = calleeSaveRegs(lclVarInterval->registerType);
+            SingleTypeRegSet       preferences    = lclVarInterval->registerPreferences & ~calleeSaveMask;
+
+            if (preferences == RBM_NONE)
+            {
+                preferences = allRegs(lclVarInterval->registerType) & ~calleeSaveMask;
+            }
+
+            assert(preferences != RBM_NONE);
+            lclVarInterval->preferCalleeSave = false;
+            lclVarInterval->registerAversion |= calleeSaveMask;
+            lclVarInterval->registerPreferences = preferences;
+        }
+#endif // FEATURE_PARTIAL_SIMD_CALLEE_SAVE
 
 #ifdef DEBUG
         if (getLsraExtendLifeTimes())

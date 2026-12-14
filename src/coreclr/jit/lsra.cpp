@@ -1866,6 +1866,7 @@ void LinearScan::identifyCandidates()
 
 #if FEATURE_PARTIAL_SIMD_CALLEE_SAVE
     // Create Intervals to use for the save & restore of the upper halves of large vector lclVars.
+    upperVectorSaveInfo = nullptr;
     if (localVarsEnregistered)
     {
         VarSetOps::Iter largeVectorVarsIter(m_compiler, largeVectorVars);
@@ -1873,6 +1874,13 @@ void LinearScan::identifyCandidates()
         while (largeVectorVarsIter.NextElem(&largeVectorVarIndex))
         {
             makeUpperVectorInterval(largeVectorVarIndex);
+        }
+
+        if (!VarSetOps::IsEmpty(m_compiler, largeVectorVars))
+        {
+            const unsigned count = m_compiler->lvaTrackedCount;
+            upperVectorSaveInfo  = m_compiler->getAllocator(CMK_LSRA).allocate<UpperVectorSaveInfo>(count);
+            memset(upperVectorSaveInfo, 0, count * sizeof(UpperVectorSaveInfo));
         }
     }
 #endif // FEATURE_PARTIAL_SIMD_CALLEE_SAVE

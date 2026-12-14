@@ -1752,6 +1752,16 @@ private:
     VARSET_TP largeVectorVars;
     // Set of large vector (TYP_SIMD32 on AVX) variables to consider for callee-save registers.
     VARSET_TP largeVectorCalleeSaveCandidateVars;
+
+    // Per large vector variable (indexed by tracked index): the number and weight of the upper vector saves that
+    // have a matching restore, and the weight of those restores.
+    struct UpperVectorSaveInfo
+    {
+        unsigned saveCount;
+        weight_t saveWeight;
+        weight_t restoreWeight;
+    };
+    UpperVectorSaveInfo* upperVectorSaveInfo;
 #endif // FEATURE_PARTIAL_SIMD_CALLEE_SAVE
 
     //-----------------------------------------------------------------------
