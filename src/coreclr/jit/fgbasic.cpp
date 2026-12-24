@@ -932,8 +932,19 @@ void Compiler::fgFindJumpTargets(const BYTE* codeAddr, IL_OFFSET codeSize, Fixed
     OPCODE opcode     = CEE_NOP;
     OPCODE prevOpcode = CEE_NOP;
     bool   handled    = false;
+
+    // Track whether the IL stack top is a constant pushed by the immediately
+    // preceding instructions, so we can identify fixed-size locallocs.
+    // Only needed for root methods (see fgCheckLocallocsForOSR).
+    //
+    bool      constSizeValid  = false;
+    IL_OFFSET constSizeOffset = BAD_IL_OFFSET;
+    ssize_t   constSize       = 0;
+
     while (codeAddr < codeEndp)
     {
+        const IL_OFFSET instrOffset = (IL_OFFSET)(codeAddr - codeBegp);
+
         prevOpcode = opcode;
         opcode     = (OPCODE)getU1LittleEndian(codeAddr);
 
@@ -968,6 +979,71 @@ void Compiler::fgFindJumpTargets(const BYTE* codeAddr, IL_OFFSET codeSize, Fixed
         }
 
         unsigned sz = opcodeSizes[opcode];
+
+        if (!isInlining && (opcode != CEE_PREFIX1))
+        {
+            switch (opcode)
+            {
+                case CEE_LDC_I4_M1:
+                case CEE_LDC_I4_0:
+                case CEE_LDC_I4_1:
+                case CEE_LDC_I4_2:
+                case CEE_LDC_I4_3:
+                case CEE_LDC_I4_4:
+                case CEE_LDC_I4_5:
+                case CEE_LDC_I4_6:
+                case CEE_LDC_I4_7:
+                case CEE_LDC_I4_8:
+                    constSizeValid  = true;
+                    constSizeOffset = instrOffset;
+                    constSize       = (ssize_t)(opcode - CEE_LDC_I4_0);
+                    break;
+
+                case CEE_LDC_I4_S:
+                case CEE_LDC_I4:
+                case CEE_LDC_I8:
+                    if (codeAddr + sz > codeEndp)
+                    {
+                        constSizeValid = false;
+                        break;
+                    }
+                    constSizeValid  = true;
+                    constSizeOffset = instrOffset;
+                    constSize       = (opcode == CEE_LDC_I4_S) ? (ssize_t)getI1LittleEndian(codeAddr)
+                                      : (opcode == CEE_LDC_I4) ? (ssize_t)getI4LittleEndian(codeAddr)
+                                                               : (ssize_t)getI8LittleEndian(codeAddr);
+                    break;
+
+                case CEE_CONV_I:
+                case CEE_CONV_U:
+                case CEE_CONV_I4:
+                case CEE_CONV_U4:
+                case CEE_CONV_I8:
+                case CEE_CONV_U8:
+                    // These preserve small non-negative values.
+                    constSizeValid = constSizeValid && (constSize >= 0) && (constSize <= INT32_MAX);
+                    break;
+
+                case CEE_LOCALLOC:
+                    if (constSizeValid && (constSize >= 0) && (fgLocallocCandidateCount < MAX_LOCALLOC_CANDIDATES))
+                    {
+                        LocallocCandidate& candidate = fgLocallocCandidates[fgLocallocCandidateCount++];
+                        candidate.sizeOffset         = constSizeOffset;
+                        candidate.locallocOffset     = instrOffset;
+                        candidate.size               = constSize;
+                    }
+                    else
+                    {
+                        fgLocallocNotCandidate = true;
+                    }
+                    constSizeValid = false;
+                    break;
+
+                default:
+                    constSizeValid = false;
+                    break;
+            }
+        }
 
         switch (opcode)
         {
@@ -3584,6 +3660,11 @@ void Compiler::fgFindBasicBlocks()
 
     fgMakeBasicBlocks(info.compCode, info.compILCodeSize, jumpTarget);
 
+    if (!compIsForInlining())
+    {
+        fgCheckLocallocsForOSR();
+    }
+
     if (compIsForInlining())
     {
         if (compInlineResult->IsFailure())
@@ -4083,6 +4164,84 @@ void Compiler::fgCheckForLoopsInHandlers()
             }
         }
     }
+}
+
+//------------------------------------------------------------------------
+// fgCheckLocallocsForOSR: determine if all the locallocs in the method
+//   will be converted into fixed-size locals by the importer.
+//
+// Notes:
+//    Sets compLocallocsAllConvertible if so. Methods whose locallocs
+//    are all converted have fixed-size frames, and so can have patchpoints.
+//
+//    This must mirror the conversion logic in the importer (see CEE_LOCALLOC
+//    in impImportBlockCode). The importer asserts the prediction holds.
+//
+void Compiler::fgCheckLocallocsForOSR()
+{
+    assert(!compIsForInlining());
+    compLocallocsAllConvertible = false;
+
+    if (!compLocallocSeen || fgLocallocNotCandidate)
+    {
+        return;
+    }
+
+    // The importer relies on folding to see the constant size, and
+    // folding is disabled in these modes.
+    //
+    if (opts.compDbgCode || opts.jitFlags->IsSet(JitFlags::JIT_FLAG_MIN_OPT))
+    {
+        return;
+    }
+
+    const ssize_t maxSize = impMaxLocallocToLocalSize();
+
+    for (unsigned i = 0; i < fgLocallocCandidateCount; i++)
+    {
+        const LocallocCandidate& candidate = fgLocallocCandidates[i];
+
+        if (candidate.size == 0)
+        {
+            // Always converted to a null pointer.
+            continue;
+        }
+
+        if (candidate.size > maxSize)
+        {
+            JITDUMP("Localloc at IL_%04X has size %zd, too large to convert to a local\n", candidate.locallocOffset,
+                    candidate.size);
+            return;
+        }
+
+        BasicBlock* block = nullptr;
+        for (BasicBlock* const b : Blocks())
+        {
+            if ((b->bbCodeOffs <= candidate.locallocOffset) && (candidate.locallocOffset < b->bbCodeOffsEnd))
+            {
+                block = b;
+                break;
+            }
+        }
+
+        // The size computation must be in the same block as the localloc,
+        // otherwise the importer may see a spill temp rather than a constant.
+        //
+        if ((block == nullptr) || (candidate.sizeOffset < block->bbCodeOffs))
+        {
+            JITDUMP("Localloc at IL_%04X size is not computed in the same block\n", candidate.locallocOffset);
+            return;
+        }
+
+        if (block->HasFlag(BBF_BACKWARD_JUMP))
+        {
+            JITDUMP("Localloc at IL_%04X is in a loop\n", candidate.locallocOffset);
+            return;
+        }
+    }
+
+    JITDUMP("All %u localloc(s) will be converted to locals\n", fgLocallocCandidateCount);
+    compLocallocsAllConvertible = true;
 }
 
 //------------------------------------------------------------------------

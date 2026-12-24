@@ -5462,7 +5462,7 @@ inline bool Compiler::compCanHavePatchpoints(const char** reason)
     const char* whyNot = nullptr;
 
 #ifdef FEATURE_ON_STACK_REPLACEMENT
-    if (compLocallocSeen)
+    if (compLocallocSeen && !compLocallocsAllConvertible)
     {
         whyNot = "OSR can't handle localloc";
     }

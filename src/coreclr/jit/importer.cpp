@@ -5897,6 +5897,31 @@ bool Compiler::impBlockIsInALoop(BasicBlock* block)
 }
 
 //------------------------------------------------------------------------
+// impMaxLocallocToLocalSize: size threshold for converting a fixed-size
+//   localloc into a local
+//
+ssize_t Compiler::impMaxLocallocToLocalSize()
+{
+#ifdef DEBUG
+    // Optionally allow this to be modified
+    return JitConfig.JitStackAllocToLocalSize();
+#else
+    return DEFAULT_MAX_LOCALLOC_TO_LOCAL_SIZE;
+#endif
+}
+
+//------------------------------------------------------------------------
+// impLocallocMustConvert: true if the importer must convert every localloc
+//   into a local, because the method's frame layout (Tier0 with patchpoints,
+//   or OSR) relies on the prediction made by fgCheckLocallocsForOSR
+//
+bool Compiler::impLocallocMustConvert()
+{
+    return !compIsForInlining() && compLocallocsAllConvertible &&
+           (opts.jitFlags->IsSet(JitFlags::JIT_FLAG_TIER0) || opts.IsOSR());
+}
+
+//------------------------------------------------------------------------
 // impMatchTaskAwaitPattern:
 //   Check if a method call starts an a task await pattern that can be
 //   optimized for runtime async
@@ -10468,7 +10493,14 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                     {
                         const ssize_t allocSize = op2->AsIntCon()->IconValue();
 
-                        bool bbInALoop = impBlockIsInALoop(block);
+                        // If the prescan predicted all locallocs convert to locals (enabling
+                        // patchpoints), honor that prediction in Tier0 and OSR methods. Blocks
+                        // may since have been marked as in a loop by a recursive tail call, but
+                        // such a call ends the lifetime of any prior localloc in this frame, so
+                        // reusing the local is safe.
+                        //
+                        const bool honorPrediction = impLocallocMustConvert();
+                        const bool bbInALoop       = !honorPrediction && impBlockIsInALoop(block);
 
                         if (allocSize == 0)
                         {
@@ -10480,12 +10512,7 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                         else if ((allocSize > 0) && !bbInALoop)
                         {
                             // Get the size threshold for local conversion
-                            ssize_t maxSize = DEFAULT_MAX_LOCALLOC_TO_LOCAL_SIZE;
-
-#ifdef DEBUG
-                            // Optionally allow this to be modified
-                            maxSize = JitConfig.JitStackAllocToLocalSize();
-#endif // DEBUG
+                            const ssize_t maxSize = impMaxLocallocToLocalSize();
 
                             if (allocSize <= maxSize)
                             {
@@ -10525,6 +10552,10 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                             compInlineResult->NoteFatal(obs);
                             return;
                         }
+
+                        // Tier0 and OSR methods may rely on the prediction that all
+                        // locallocs convert (see fgCheckLocallocsForOSR).
+                        assert(!impLocallocMustConvert());
 
                         op1 = gtNewOperNode(GT_LCLHEAP, TYP_I_IMPL, op2);
                         // We do not model stack overflow from localloc as an exception side effect,

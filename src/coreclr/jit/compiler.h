@@ -3325,6 +3325,25 @@ public:
 
     void fgCheckForLoopsInHandlers();
 
+    // Locallocs found by the IL prescan. Used to determine if every localloc in
+    // the method will be converted into a fixed-size local by the importer.
+    //
+    struct LocallocCandidate
+    {
+        IL_OFFSET sizeOffset;     // IL offset of the instruction that pushes the constant size
+        IL_OFFSET locallocOffset; // IL offset of the localloc
+        ssize_t   size;
+    };
+
+    static const unsigned MAX_LOCALLOC_CANDIDATES = 4;
+    LocallocCandidate     fgLocallocCandidates[MAX_LOCALLOC_CANDIDATES];
+    unsigned              fgLocallocCandidateCount = 0;
+    bool                  fgLocallocNotCandidate   = false; // A localloc was seen that is not a candidate
+
+    void    fgCheckLocallocsForOSR();
+    ssize_t impMaxLocallocToLocalSize();
+    bool    impLocallocMustConvert();
+
 #ifdef DEBUG
     void dispIncomingEHClause(unsigned num, const CORINFO_EH_CLAUSE& clause);
     void dispOutgoingEHClause(unsigned num, const CORINFO_EH_CLAUSE& clause);
@@ -11348,6 +11367,7 @@ public:
     bool compTailCallUsed             = false; // Does the method do a tailcall
     bool compTailPrefixSeen           = false; // Does the method IL have tail. prefix
     bool compLocallocSeen             = false; // Does the method IL have localloc opcode
+    bool compLocallocsAllConvertible  = false; // Will all IL locallocs be converted to fixed-size locals?
     bool compLocallocUsed             = false; // Does the method use localloc.
     bool compLocallocOptimized        = false; // Does the method have an optimized localloc
     bool compQmarkUsed                = false; // Does the method use GT_QMARK/GT_COLON
